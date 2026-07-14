@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -736,6 +737,117 @@ func TestHermesClientAutoApprovesPermissionRequest(t *testing.T) {
 	}
 }
 
+// TestHermesClientEditPermissionGateDeniesEditRequest pins ION-60's core
+// gate contract: once accept_edits is (or was attempted to be) activated,
+// an edit-kind session/request_permission that still reaches the client
+// must be denied via an offered reject_once, even though a safe allow_once
+// grant is also offered — Hermes only asks about edits outside cwd/sensitive
+// once accept_edits is active, so anything reaching us here is not safe to
+// auto-approve.
+func TestHermesClientEditPermissionGateDeniesEditRequest(t *testing.T) {
+	t.Parallel()
+
+	w := &bufferWriter{}
+	c := &hermesClient{
+		cfg:     Config{Logger: slog.Default()},
+		stdin:   w,
+		pending: make(map[int]*pendingRPC),
+	}
+	c.editPermissionGateActive.Store(true)
+
+	c.handleLine(`{"jsonrpc":"2.0","id":42,"method":"session/request_permission","params":{"sessionId":"ses_1","options":[{"optionId":"allow_once","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}],"toolCall":{"toolCallId":"tc_1","kind":"edit","title":"write: /outside/secret.env"}}}`)
+
+	optionID, isErr := decodeACPPermissionReply(t, w.String())
+	if isErr {
+		t.Fatalf("expected a selected outcome, got a JSON-RPC error reply: %s", w.String())
+	}
+	if optionID != "deny" {
+		t.Errorf("optionId: got %q, want %q (reject_once must win over the offered allow_once while the gate is active)", optionID, "deny")
+	}
+}
+
+// TestHermesClientEditPermissionGateStillGrantsNonEditRequest pins the
+// other half of the gate contract: it only applies to edit-kind tool calls.
+// A non-edit permission request (e.g. a shell command) offered while the
+// gate is active must still get the normal safe-grant selection.
+func TestHermesClientEditPermissionGateStillGrantsNonEditRequest(t *testing.T) {
+	t.Parallel()
+
+	w := &bufferWriter{}
+	c := &hermesClient{
+		cfg:     Config{Logger: slog.Default()},
+		stdin:   w,
+		pending: make(map[int]*pendingRPC),
+	}
+	c.editPermissionGateActive.Store(true)
+
+	c.handleLine(`{"jsonrpc":"2.0","id":43,"method":"session/request_permission","params":{"sessionId":"ses_1","options":[{"optionId":"allow_once","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}],"toolCall":{"toolCallId":"tc_2","kind":"execute","title":"terminal: ls -la"}}}`)
+
+	optionID, isErr := decodeACPPermissionReply(t, w.String())
+	if isErr {
+		t.Fatalf("expected a selected outcome, got a JSON-RPC error reply: %s", w.String())
+	}
+	if optionID != "allow_once" {
+		t.Errorf("optionId: got %q, want %q (non-edit requests must keep the safe-grant selection while the gate is active)", optionID, "allow_once")
+	}
+}
+
+// TestHermesClientEditPermissionGateInactiveGrantsEditRequest pins that the
+// gate only applies when hermesBackend.Execute has actually attempted
+// session/set_mode. Kimi, Kiro, qoder, and traecli all construct a
+// hermesClient the same zero-value way (see kimi.go / kiro.go), so this
+// exercises exactly their default state and confirms multica#5300's
+// allow_once-selection behavior is unchanged for them.
+func TestHermesClientEditPermissionGateInactiveGrantsEditRequest(t *testing.T) {
+	t.Parallel()
+
+	w := &bufferWriter{}
+	c := &hermesClient{
+		cfg:     Config{Logger: slog.Default()},
+		stdin:   w,
+		pending: make(map[int]*pendingRPC),
+	}
+	// editPermissionGateActive left at its zero value (false) — the state
+	// every non-hermes ACP backend sharing hermesClient runs in.
+
+	c.handleLine(`{"jsonrpc":"2.0","id":44,"method":"session/request_permission","params":{"sessionId":"ses_1","options":[{"optionId":"allow_once","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}],"toolCall":{"toolCallId":"tc_3","kind":"edit","title":"write: reply.md"}}}`)
+
+	optionID, isErr := decodeACPPermissionReply(t, w.String())
+	if isErr {
+		t.Fatalf("expected a selected outcome, got a JSON-RPC error reply: %s", w.String())
+	}
+	if optionID != "allow_once" {
+		t.Errorf("optionId: got %q, want %q (gate inactive must preserve today's grant behavior)", optionID, "allow_once")
+	}
+}
+
+// decodeACPPermissionReply parses a recorded handleAgentRequest reply and
+// returns the selected optionId, or isErr=true if the reply was a JSON-RPC
+// error instead of a selected outcome.
+func decodeACPPermissionReply(t *testing.T, raw string) (optionID string, isErr bool) {
+	t.Helper()
+	var resp struct {
+		Result *struct {
+			Outcome struct {
+				OptionID string `json:"optionId"`
+			} `json:"outcome"`
+		} `json:"result"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &resp); err != nil {
+		t.Fatalf("reply is not valid JSON: %q err=%v", raw, err)
+	}
+	if resp.Error != nil {
+		return "", true
+	}
+	if resp.Result == nil {
+		t.Fatalf("reply has neither result nor error: %q", raw)
+	}
+	return resp.Result.Outcome.OptionID, false
+}
+
 // TestHermesClientReplesMethodNotFoundForUnknownAgentRequest ensures
 // that any agent → client request we don't explicitly handle gets a
 // proper JSON-RPC error back, not silence. Silence would block the
@@ -1455,6 +1567,9 @@ while IFS= read -r line; do
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses_model","models":{"currentModelId":"nous:moonshotai/kimi-k2.6","availableModels":[{"modelId":"nous:moonshotai/kimi-k2.6","name":"moonshotai/kimi-k2.6"}]}}}\n' "$id"
       ;;
+    *'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
     *'"method":"session/prompt"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":17,"outputTokens":5,"cachedReadTokens":3}}}\n' "$id"
       exit 0
@@ -1531,6 +1646,9 @@ while IFS= read -r line; do
       ;;
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses_429"}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
       # Mimic hermes' real-world stderr block on a 429.
@@ -1737,6 +1855,9 @@ while IFS= read -r line; do
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid"
       ;;
+    *'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
     *'"method":"session/prompt"'*)
       printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Session not found"}}\n' "$id"
       exit 0
@@ -1816,6 +1937,9 @@ while IFS= read -r line; do
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid"
       ;;
+    *'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
     *'"method":"session/set_model"'*)
       printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Session not found"}}\n' "$id"
       exit 0
@@ -1893,6 +2017,9 @@ while IFS= read -r line; do
       ;;
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses_ok"}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
       # Per-attempt rate-limit warning that hermes routinely logs on
@@ -2137,6 +2264,9 @@ while IFS= read -r line; do
     *'"method":"session/new"'*|*'"method":"session/resume"'*|*'"method":"session/load"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"` + sessionID + `"}}\n' "$id"
       ;;
+    *'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
     *'"method":"session/set_model"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
@@ -2219,6 +2349,226 @@ func TestHermesSetModelPreservesCustomModelIDWithColon(t *testing.T) {
 	}
 	if params["modelId"] != "custom:lfm2.5:8b" {
 		t.Errorf("session/set_model.modelId must be passed verbatim, got %v", params["modelId"])
+	}
+}
+
+// TestHermesActivatesAcceptEditsModeOnNewSession pins ION-60: a fresh
+// Hermes session must send `session/set_mode` with the exact session id
+// from session/new and modeId "accept_edits" before session/prompt, so
+// in-workdir edits are auto-approved by Hermes itself instead of
+// round-tripping through session/request_permission.
+func TestHermesActivatesAcceptEditsModeOnNewSession(t *testing.T) {
+	t.Parallel()
+
+	recordPath := filepath.Join(t.TempDir(), "frames.jsonl")
+	fakePath := filepath.Join(t.TempDir(), "hermes")
+	writeTestExecutable(t, fakePath, []byte(fakeACPRecordingScript(recordPath, "ses_new_mode", `{}`)))
+
+	backend, err := New("hermes", Config{ExecutablePath: fakePath, Logger: slog.Default()})
+	if err != nil {
+		t.Fatalf("new hermes backend: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	session, err := backend.Execute(ctx, "prompt-ignored", ExecOptions{
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	go func() {
+		for range session.Messages {
+		}
+	}()
+	select {
+	case result := <-session.Result:
+		if result.Status != "completed" {
+			t.Fatalf("expected completed result, got %q: %s", result.Status, result.Error)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timeout waiting for result")
+	}
+
+	// set_mode must be sent before prompt.
+	data, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatalf("read record file: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	setModeIdx, promptIdx := -1, -1
+	for i, line := range lines {
+		switch {
+		case strings.Contains(line, `"method":"session/set_mode"`):
+			setModeIdx = i
+		case strings.Contains(line, `"method":"session/prompt"`):
+			promptIdx = i
+		}
+	}
+	if setModeIdx == -1 {
+		t.Fatalf("no session/set_mode frame recorded: %v", lines)
+	}
+	if promptIdx == -1 || setModeIdx >= promptIdx {
+		t.Fatalf("expected session/set_mode (idx %d) before session/prompt (idx %d)", setModeIdx, promptIdx)
+	}
+
+	frame := findRecordedFrame(t, recordPath, "session/set_mode")
+	params, ok := frame["params"].(map[string]any)
+	if !ok {
+		t.Fatalf("session/set_mode params: got %T, want map", frame["params"])
+	}
+	if params["sessionId"] != "ses_new_mode" {
+		t.Errorf("session/set_mode.sessionId = %v, want ses_new_mode", params["sessionId"])
+	}
+	if params["modeId"] != "accept_edits" {
+		t.Errorf("session/set_mode.modeId = %v, want accept_edits", params["modeId"])
+	}
+}
+
+// TestHermesActivatesAcceptEditsModeOnResumedSession is the resume sibling
+// of TestHermesActivatesAcceptEditsModeOnNewSession: accept_edits must be
+// (re)activated for the resumed session id too, since Hermes state is
+// per-session and a resumed task gets a fresh ACP process.
+func TestHermesActivatesAcceptEditsModeOnResumedSession(t *testing.T) {
+	t.Parallel()
+
+	recordPath := filepath.Join(t.TempDir(), "frames.jsonl")
+	fakePath := filepath.Join(t.TempDir(), "hermes")
+	writeTestExecutable(t, fakePath, []byte(fakeACPRecordingScript(recordPath, "ses_resumed_mode", `{}`)))
+
+	backend, err := New("hermes", Config{ExecutablePath: fakePath, Logger: slog.Default()})
+	if err != nil {
+		t.Fatalf("new hermes backend: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	session, err := backend.Execute(ctx, "prompt-ignored", ExecOptions{
+		Timeout:         5 * time.Second,
+		ResumeSessionID: "ses_resumed_mode",
+	})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	go func() {
+		for range session.Messages {
+		}
+	}()
+	select {
+	case result := <-session.Result:
+		if result.Status != "completed" {
+			t.Fatalf("expected completed result, got %q: %s", result.Status, result.Error)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timeout waiting for result")
+	}
+
+	frame := findRecordedFrame(t, recordPath, "session/set_mode")
+	params, ok := frame["params"].(map[string]any)
+	if !ok {
+		t.Fatalf("session/set_mode params: got %T, want map", frame["params"])
+	}
+	if params["sessionId"] != "ses_resumed_mode" {
+		t.Errorf("session/set_mode.sessionId = %v, want ses_resumed_mode", params["sessionId"])
+	}
+	if params["modeId"] != "accept_edits" {
+		t.Errorf("session/set_mode.modeId = %v, want accept_edits", params["modeId"])
+	}
+}
+
+// fakeHermesACPSetModeFailureScript impersonates a Hermes version that
+// doesn't support session/set_mode: the call fails with a JSON-RPC error
+// (method not found). session/prompt then round-trips a single edit-kind
+// session/request_permission back through the client — offering both a
+// safe allow_once grant and a reject_once — before completing normally.
+// The client's chosen optionId is echoed back into the agent's own text
+// output (`selected-option:<id>`) so the Go test can assert on it without
+// needing to inspect hermesClient's private gate state directly.
+func fakeHermesACPSetModeFailureScript() string {
+	return `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses_gatefail"}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found: session/set_mode"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      PROMPT_ID=$id
+      printf '{"jsonrpc":"2.0","id":9001,"method":"session/request_permission","params":{"sessionId":"ses_gatefail","options":[{"optionId":"allow_once","kind":"allow_once"},{"optionId":"deny_once","kind":"reject_once"}],"toolCall":{"toolCallId":"tc_edit","kind":"edit","title":"write: /outside/secrets.env"}}}\n'
+      ;;
+    *'"id":9001'*)
+      opt=$(printf '%s' "$line" | sed -n 's/.*"optionId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_gatefail","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"selected-option:%s"}}}}\n' "$opt"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$PROMPT_ID"
+      exit 0
+      ;;
+  esac
+done
+`
+}
+
+// TestHermesBackendFailsClosedOnEditPermissionWhenModeActivationFails pins
+// ION-60's compatibility requirement: when session/set_mode is unsupported
+// or fails, the task must not fail outright (non-edit / edit-free tasks
+// stay usable), but the edit-permission gate still latches active so any
+// edit permission request that does arrive is denied via reject_once
+// rather than silently granted — and the failure itself is logged clearly
+// rather than silently claiming accept_edits sandboxing that was never
+// confirmed.
+func TestHermesBackendFailsClosedOnEditPermissionWhenModeActivationFails(t *testing.T) {
+	t.Parallel()
+
+	fakePath := filepath.Join(t.TempDir(), "hermes")
+	writeTestExecutable(t, fakePath, []byte(fakeHermesACPSetModeFailureScript()))
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	backend, err := New("hermes", Config{ExecutablePath: fakePath, Logger: logger})
+	if err != nil {
+		t.Fatalf("new hermes backend: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	session, err := backend.Execute(ctx, "prompt-ignored", ExecOptions{
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	go func() {
+		for range session.Messages {
+		}
+	}()
+
+	select {
+	case result, ok := <-session.Result:
+		if !ok {
+			t.Fatal("result channel closed without a value")
+		}
+		if result.Status != "completed" {
+			t.Fatalf("mode activation failure must not fail the task, got %q (error=%q)", result.Status, result.Error)
+		}
+		if !strings.Contains(result.Output, "selected-option:deny_once") {
+			t.Fatalf("expected the client to deny the edit permission request via reject_once despite the offered allow_once, got output %q", result.Output)
+		}
+		if strings.Contains(result.Output, "selected-option:allow_once") {
+			t.Fatalf("edit permission request must not be granted after mode activation failed, got output %q", result.Output)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timeout waiting for result")
+	}
+
+	if !strings.Contains(logBuf.String(), "accept_edits mode activation failed") {
+		t.Errorf("expected mode activation failure to be logged clearly, got logs: %q", logBuf.String())
 	}
 }
 

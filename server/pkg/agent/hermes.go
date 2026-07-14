@@ -407,7 +407,36 @@ func (b *hermesBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		c.sessionID = sessionID
 		b.cfg.Logger.Info("hermes session created", "session_id", sessionID)
 
-		// 3. If the caller picked a model (via agent.model from the
+		// 3. Activate Hermes' `accept_edits` session mode so writes inside
+		// the session cwd/workspace are auto-approved by Hermes itself
+		// (acp_adapter/edit_approval.py) instead of round-tripping through
+		// session/request_permission for every file write. We deliberately
+		// do not parse Hermes' edit diff paths ourselves to duplicate that
+		// sandbox check client-side — that duplicated policy is exactly what
+		// made the discarded path-parser approach error-prone (multi-file
+		// patches, symlinks).
+		//
+		// Whether this succeeds or fails, c.editPermissionGateActive latches
+		// true: once Hermes is asked to auto-approve in-workdir edits, any
+		// edit permission request that still reaches us must be an
+		// out-of-workdir/sensitive edit (or, if activation failed, one we
+		// can no longer trust Hermes to have sandboxed at all) — either way
+		// handleAgentRequest denies it via reject_once rather than silently
+		// keep granting edits as if accept_edits were confirmed active. This
+		// does not fail the task: a task with no edits, or one that only
+		// ever touches the cwd, keeps working even when set_mode itself
+		// isn't supported by the running Hermes version.
+		if _, err := c.request(runCtx, "session/set_mode", map[string]any{
+			"sessionId": sessionID,
+			"modeId":    "accept_edits",
+		}); err != nil {
+			b.cfg.Logger.Warn("hermes accept_edits mode activation failed; failing closed on edit permission requests for this session", "error", err, "session_id", sessionID)
+		} else {
+			b.cfg.Logger.Info("hermes accept_edits mode activated", "session_id", sessionID)
+		}
+		c.editPermissionGateActive.Store(true)
+
+		// 4. If the caller picked a model (via agent.model from the
 		// UI dropdown), ask hermes to switch the session to it
 		// before we send any prompt. Hermes' _build_model_state
 		// exposes modelId as `provider:model` — we pass that
@@ -445,7 +474,7 @@ func (b *hermesBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 			b.cfg.Logger.Info("hermes session model set", "model", opts.Model)
 		}
 
-		// 4. Send the prompt and wait for PromptResponse.
+		// 5. Send the prompt and wait for PromptResponse.
 		//
 		// Do NOT prepend opts.SystemPrompt here. Hermes ACP loads project/context
 		// files from cwd (AGENTS.md, .agent_context, etc.) itself; duplicating the
@@ -589,6 +618,16 @@ type hermesClient struct {
 	// acceptNotification can drop ACP session updates before dispatching to
 	// handlers that mutate client state such as usage or pending tool calls.
 	acceptNotification func(updateType string) bool
+
+	// editPermissionGateActive is set once hermesBackend.Execute has
+	// attempted to activate the `accept_edits` session mode (success or
+	// failure — see the session/set_mode call site). While set, an edit-kind
+	// session/request_permission that still reaches handleAgentRequest is
+	// denied outright rather than considered for a grant. It stays false
+	// (its zero value) for every other ACP backend that constructs a
+	// hermesClient directly (kimi, kiro, qoder, traecli), so their
+	// permission handling is unaffected.
+	editPermissionGateActive atomic.Bool
 
 	// pendingTools buffers the args for tool calls whose input streams in
 	// across multiple ACP tool_call_update messages (kimi does this —
@@ -737,7 +776,21 @@ func (c *hermesClient) handleAgentRequest(raw map[string]json.RawMessage) {
 	var resp map[string]any
 	switch method {
 	case "session/request_permission":
-		optionID, grant, ok := selectACPPermissionOption(raw["params"])
+		var optionID string
+		var grant, ok bool
+		if c.editPermissionGateActive.Load() && isACPEditPermissionRequest(raw["params"]) {
+			// accept_edits is (or was attempted to be) active for this
+			// session: Hermes already auto-approved every in-workdir edit
+			// itself, so an edit request that still reaches us is by
+			// definition outside cwd/sensitive — or, if activation failed,
+			// one we can no longer trust Hermes to have sandboxed. Deny it
+			// by selecting an offered reject_once rather than falling back
+			// to the normal safe-grant selection below.
+			optionID, ok = selectACPRejectOnce(raw["params"])
+			grant = false
+		} else {
+			optionID, grant, ok = selectACPPermissionOption(raw["params"])
+		}
 		if ok {
 			// Select an offered option — either a safe grant (approve) or,
 			// when no safe grant exists, an offered reject_once (deny THIS
@@ -755,9 +808,12 @@ func (c *hermesClient) handleAgentRequest(raw map[string]json.RawMessage) {
 					},
 				},
 			}
-			if grant {
+			switch {
+			case grant:
 				c.cfg.Logger.Debug("auto-approved agent permission request", "method", method, "optionId", optionID)
-			} else {
+			case c.editPermissionGateActive.Load() && isACPEditPermissionRequest(raw["params"]):
+				c.cfg.Logger.Warn("accept_edits gate active; denying edit permission request that still reached the client", "method", method, "optionId", optionID)
+			default:
 				c.cfg.Logger.Warn("no safe grant offered; selecting offered reject option", "method", method, "optionId", optionID)
 			}
 		} else {
@@ -883,6 +939,49 @@ func selectACPPermissionOption(params json.RawMessage) (optionID string, grant b
 	// 4. Nothing safely selectable (empty, malformed, permanent-only, or
 	//    reject_always-only). Signal the caller to return a protocol error.
 	return "", false, false
+}
+
+// isACPEditPermissionRequest reports whether a session/request_permission
+// request's toolCall is edit-kind (ACP toolCall.kind == "edit"). Used to gate
+// the accept_edits deny-by-default path in handleAgentRequest to edits only,
+// so a shell command or other non-edit permission request offered while the
+// gate is active still gets the normal safe-grant selection.
+func isACPEditPermissionRequest(params json.RawMessage) bool {
+	var p struct {
+		ToolCall struct {
+			Kind string `json:"kind"`
+		} `json:"toolCall"`
+	}
+	if len(params) == 0 {
+		return false
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(p.ToolCall.Kind), "edit")
+}
+
+// selectACPRejectOnce returns an offered reject_once optionId, ignoring any
+// grant options — used once accept_edits is active (or activation failed) to
+// deny an edit permission request outright instead of considering the normal
+// grant-preference order in selectACPPermissionOption. ok=false when no
+// reject_once option is offered (empty/malformed/grant-only options),
+// signalling the caller to return a protocol error rather than fabricate one.
+func selectACPRejectOnce(params json.RawMessage) (optionID string, ok bool) {
+	var p struct {
+		Options []acpPermissionOption `json:"options"`
+	}
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return "", false
+		}
+	}
+	for _, opt := range p.Options {
+		if opt.OptionID != "" && strings.EqualFold(strings.TrimSpace(opt.Kind), acpKindRejectOnce) {
+			return opt.OptionID, true
+		}
+	}
+	return "", false
 }
 
 // isACPGrantKind reports whether an ACP PermissionOptionKind grants the
